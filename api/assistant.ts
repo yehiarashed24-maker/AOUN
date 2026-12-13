@@ -1,4 +1,4 @@
-import type { IncomingMessage, ServerResponse } from 'node:http';
+export const maxDuration = 30;
 
 interface ChatTurn {
   role: 'user' | 'model';
@@ -26,14 +26,11 @@ interface PublicContextSnapshot {
   }>;
 }
 
-type VercelIncomingMessage = IncomingMessage & { body?: unknown };
-
 const MAX_BODY_BYTES = 16 * 1024;
 const MAX_TURNS = 8;
 const MAX_MESSAGE_CHARS = 600;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 15;
-const UPSTREAM_TIMEOUT_MS = 15_000;
 const ALLOWED_MODEL_PATTERN = /^[a-zA-Z0-9._-]+$/;
 
 const ipHits = new Map<string, number[]>();
@@ -55,14 +52,22 @@ function isRateLimited(ip: string): { limited: boolean; retryAfterSec: number } 
   return { limited: false, retryAfterSec: 0 };
 }
 
-function sendJson(res: ServerResponse, status: number, payload: Record<string, unknown>) {
-  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('Referrer-Policy', 'no-referrer');
-  res.statusCode = status;
-  res.end(JSON.stringify(payload));
+function jsonResponse(
+  status: number,
+  payload: Record<string, unknown>,
+  extraHeaders?: Record<string, string>
+): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store, no-cache, must-revalidate',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer',
+      ...(extraHeaders ?? {}),
+    },
+  });
 }
 
 function sanitizeText(input: unknown, maxLen: number): string {
@@ -71,10 +76,10 @@ function sanitizeText(input: unknown, maxLen: number): string {
   return cleaned.slice(0, maxLen);
 }
 
-function isAllowedOrigin(req: IncomingMessage): boolean {
-  const origin = req.headers.origin;
+function isAllowedOrigin(request: Request): boolean {
+  const origin = request.headers.get('origin');
   if (!origin) return true;
-  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+  const host = request.headers.get('x-forwarded-host') || request.headers.get('host') || '';
   try {
     const parsed = new URL(origin);
     if (host && parsed.host === host) return true;
@@ -82,65 +87,6 @@ function isAllowedOrigin(req: IncomingMessage): boolean {
   } catch {
     return false;
   }
-}
-
-async function readJsonBody(
-  req: VercelIncomingMessage
-): Promise<{ ok: true; data: unknown } | { ok: false; status: number; error: string }> {
-  if (req.body !== undefined) {
-    if (typeof req.body === 'string') {
-      if (Buffer.byteLength(req.body, 'utf8') > MAX_BODY_BYTES) {
-        return { ok: false, status: 413, error: 'Payload too large' };
-      }
-      try {
-        return { ok: true, data: JSON.parse(req.body) };
-      } catch {
-        return { ok: false, status: 400, error: 'Invalid JSON body' };
-      }
-    }
-    const serialized = JSON.stringify(req.body);
-    if (Buffer.byteLength(serialized, 'utf8') > MAX_BODY_BYTES) {
-      return { ok: false, status: 413, error: 'Payload too large' };
-    }
-    return { ok: true, data: req.body };
-  }
-
-  return new Promise((resolve) => {
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-    let settled = false;
-
-    const finish = (
-      result: { ok: true; data: unknown } | { ok: false; status: number; error: string }
-    ) => {
-      if (settled) return;
-      settled = true;
-      resolve(result);
-    };
-
-    req.on('data', (chunk: Buffer) => {
-      totalBytes += chunk.length;
-      if (totalBytes > MAX_BODY_BYTES) {
-        req.destroy();
-        finish({ ok: false, status: 413, error: 'Payload too large' });
-        return;
-      }
-      chunks.push(chunk);
-    });
-
-    req.on('end', () => {
-      try {
-        const raw = Buffer.concat(chunks).toString('utf8');
-        finish({ ok: true, data: JSON.parse(raw) });
-      } catch {
-        finish({ ok: false, status: 400, error: 'Invalid JSON body' });
-      }
-    });
-
-    req.on('error', () => {
-      finish({ ok: false, status: 400, error: 'Request stream error' });
-    });
-  });
 }
 
 function sanitizeContext(raw: unknown): PublicContextSnapshot {
@@ -273,47 +219,111 @@ function suggestSafeRoutes(
   return links.slice(0, 2);
 }
 
-export default async function handler(req: VercelIncomingMessage, res: ServerResponse) {
-  if (req.method !== 'POST') {
-    res.setHeader('Allow', 'POST');
-    return sendJson(res, 405, { error: 'Method not allowed' });
+async function callGemini(
+  model: string,
+  apiKey: string,
+  systemInstruction: string,
+  messages: ChatTurn[],
+  timeoutMs: number
+): Promise<{ ok: true; text: string } | { ok: false; status: number }> {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+  const upstreamRes = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey,
+    },
+    body: JSON.stringify({
+      systemInstruction: {
+        parts: [{ text: systemInstruction }],
+      },
+      contents: messages.map((m) => ({
+        role: m.role,
+        parts: [{ text: m.text }],
+      })),
+      generationConfig: {
+        temperature: 0.4,
+        maxOutputTokens: 320,
+      },
+    }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  if (!upstreamRes.ok) {
+    return { ok: false, status: upstreamRes.status };
   }
 
-  if (!isAllowedOrigin(req)) {
-    return sendJson(res, 403, { error: 'Forbidden origin' });
+  const data = (await upstreamRes.json()) as {
+    candidates?: Array<{
+      content?: { parts?: Array<{ text?: string }> };
+    }>;
+  };
+
+  const text =
+    data.candidates?.[0]?.content?.parts
+      ?.map((p) => (typeof p.text === 'string' ? p.text : ''))
+      .join('\n')
+      .trim() || '';
+
+  if (!text) return { ok: false, status: 502 };
+  return { ok: true, text };
+}
+
+export async function GET(): Promise<Response> {
+  return jsonResponse(405, { error: 'Method not allowed' }, { Allow: 'POST' });
+}
+
+export async function POST(request: Request): Promise<Response> {
+  if (!isAllowedOrigin(request)) {
+    return jsonResponse(403, { error: 'Forbidden origin' });
   }
 
-  const contentType = String(req.headers['content-type'] || '').toLowerCase();
+  const contentType = (request.headers.get('content-type') || '').toLowerCase();
   if (!contentType.includes('application/json')) {
-    return sendJson(res, 415, { error: 'Content-Type must be application/json' });
+    return jsonResponse(415, { error: 'Content-Type must be application/json' });
   }
 
-  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0]?.trim();
-  const clientIp = forwarded || String(req.socket?.remoteAddress || 'unknown');
+  const forwarded = (request.headers.get('x-forwarded-for') || '').split(',')[0]?.trim();
+  const clientIp = forwarded || 'unknown';
   const rate = isRateLimited(clientIp);
   if (rate.limited) {
-    res.setHeader('Retry-After', String(rate.retryAfterSec));
-    return sendJson(res, 429, {
-      error: 'Rate limit exceeded',
-      retryAfterSec: rate.retryAfterSec,
-    });
+    return jsonResponse(
+      429,
+      { error: 'Rate limit exceeded', retryAfterSec: rate.retryAfterSec },
+      { 'Retry-After': String(rate.retryAfterSec) }
+    );
   }
 
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   const rawModel = (process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite').trim();
-  const safeModel = ALLOWED_MODEL_PATTERN.test(rawModel) ? rawModel : 'gemini-3.1-flash-lite';
+  const primaryModel = ALLOWED_MODEL_PATTERN.test(rawModel) ? rawModel : 'gemini-3.1-flash-lite';
+  const fallbackModel =
+    primaryModel === 'gemini-flash-lite-latest' ? 'gemini-3.1-flash-lite' : 'gemini-flash-lite-latest';
 
   if (!apiKey) {
-    return sendJson(res, 503, { error: 'Assistant service is not configured' });
+    return jsonResponse(503, { error: 'Assistant service is not configured' });
   }
 
-  const bodyResult = await readJsonBody(req);
-  if (!bodyResult.ok) {
-    return sendJson(res, bodyResult.status, { error: bodyResult.error });
+  let rawBody = '';
+  try {
+    rawBody = await request.text();
+  } catch {
+    return jsonResponse(400, { error: 'Could not read request body' });
+  }
+
+  if (new TextEncoder().encode(rawBody).length > MAX_BODY_BYTES) {
+    return jsonResponse(413, { error: 'Payload too large' });
+  }
+
+  let parsedBody: unknown;
+  try {
+    parsedBody = JSON.parse(rawBody);
+  } catch {
+    return jsonResponse(400, { error: 'Invalid JSON body' });
   }
 
   const payload = (
-    bodyResult.data && typeof bodyResult.data === 'object' ? bodyResult.data : {}
+    parsedBody && typeof parsedBody === 'object' ? parsedBody : {}
   ) as Record<string, unknown>;
 
   const language: 'en' | 'ar' = payload.language === 'ar' ? 'ar' : 'en';
@@ -331,72 +341,50 @@ export default async function handler(req: VercelIncomingMessage, res: ServerRes
     .filter((m) => m.text.length > 0);
 
   if (messages.length === 0 || messages[messages.length - 1].role !== 'user') {
-    return sendJson(res, 400, { error: 'A valid user message is required' });
+    return jsonResponse(400, { error: 'A valid user message is required' });
   }
 
   const safeContext = sanitizeContext(payload.context);
   const systemInstruction = buildSystemInstruction(language, safeContext);
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${safeModel}:generateContent`;
 
-  try {
-    const upstreamRes = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-      },
-      body: JSON.stringify({
-        systemInstruction: {
-          parts: [{ text: systemInstruction }],
-        },
-        contents: messages.map((m) => ({
-          role: m.role,
-          parts: [{ text: m.text }],
-        })),
-        generationConfig: {
-          temperature: 0.4,
-          maxOutputTokens: 320,
-        },
-      }),
-      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-    });
+  const modelsToTry = [
+    { model: primaryModel, timeoutMs: 11_000 },
+    { model: fallbackModel, timeoutMs: 13_000 },
+  ];
 
-    if (!upstreamRes.ok) {
-      const status = upstreamRes.status === 429 ? 429 : 502;
-      return sendJson(res, status, {
-        error: status === 429 ? 'Upstream rate limit reached' : 'Assistant temporarily unavailable',
-      });
+  let lastStatus = 502;
+  for (const attempt of modelsToTry) {
+    try {
+      const result = await callGemini(
+        attempt.model,
+        apiKey,
+        systemInstruction,
+        messages,
+        attempt.timeoutMs
+      );
+      if (result.ok) {
+        const safeReply = result.text
+          .replace(/<[^>]*>/g, '')
+          .replace(/AQ\.[A-Za-z0-9_-]{10,}/g, '[redacted]')
+          .slice(0, 1500);
+
+        const lastUserText = messages[messages.length - 1].text;
+        const suggestions = suggestSafeRoutes(lastUserText, safeReply, language);
+        return jsonResponse(200, { reply: safeReply, suggestions });
+      }
+      lastStatus = result.status === 429 ? 429 : 502;
+      if (result.status === 429) break;
+    } catch {
+      lastStatus = 504;
     }
-
-    const data = (await upstreamRes.json()) as {
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> };
-      }>;
-    };
-
-    const rawReply =
-      data.candidates?.[0]?.content?.parts
-        ?.map((p) => (typeof p.text === 'string' ? p.text : ''))
-        .join('\n')
-        .trim() || '';
-
-    if (!rawReply) {
-      return sendJson(res, 502, { error: 'Empty response from assistant' });
-    }
-
-    const safeReply = rawReply
-      .replace(/<[^>]*>/g, '')
-      .replace(/AQ\.[A-Za-z0-9_-]{10,}/g, '[redacted]')
-      .slice(0, 1500);
-
-    const lastUserText = messages[messages.length - 1].text;
-    const suggestions = suggestSafeRoutes(lastUserText, safeReply, language);
-
-    return sendJson(res, 200, {
-      reply: safeReply,
-      suggestions,
-    });
-  } catch {
-    return sendJson(res, 504, { error: 'Assistant request timed out' });
   }
+
+  return jsonResponse(lastStatus, {
+    error:
+      lastStatus === 429
+        ? 'Upstream rate limit reached'
+        : lastStatus === 504
+          ? 'Assistant request timed out'
+          : 'Assistant temporarily unavailable',
+  });
 }
