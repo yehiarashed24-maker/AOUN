@@ -76,6 +76,12 @@ function sanitizeText(input: unknown, maxLen: number): string {
   return cleaned.slice(0, maxLen);
 }
 
+function sanitizeEnvSecret(raw: string | undefined): string {
+  if (!raw) return '';
+  // Strip accidental quotes, whitespace, newlines, or non-ASCII chars pasted into Vercel env vars
+  return raw.replace(/['"\s]/g, '').replace(/[^\x21-\x7E]/g, '');
+}
+
 function isAllowedOrigin(request: Request): boolean {
   const origin = request.headers.get('origin');
   if (!origin) return true;
@@ -225,48 +231,69 @@ async function callGemini(
   systemInstruction: string,
   messages: ChatTurn[],
   timeoutMs: number
-): Promise<{ ok: true; text: string } | { ok: false; status: number }> {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-  const upstreamRes = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey,
-    },
-    body: JSON.stringify({
-      systemInstruction: {
-        parts: [{ text: systemInstruction }],
-      },
-      contents: messages.map((m) => ({
-        role: m.role,
-        parts: [{ text: m.text }],
-      })),
-      generationConfig: {
-        temperature: 0.4,
-        maxOutputTokens: 320,
-      },
-    }),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+): Promise<{ ok: true; text: string } | { ok: false; status: number; code: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  if (!upstreamRes.ok) {
-    return { ok: false, status: upstreamRes.status };
+  try {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+    const upstreamRes = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify({
+        systemInstruction: {
+          parts: [{ text: systemInstruction }],
+        },
+        contents: messages.map((m) => ({
+          role: m.role,
+          parts: [{ text: m.text }],
+        })),
+        generationConfig: {
+          temperature: 0.4,
+          maxOutputTokens: 320,
+        },
+      }),
+      signal: controller.signal,
+    });
+
+    if (!upstreamRes.ok) {
+      return {
+        ok: false,
+        status: upstreamRes.status,
+        code: `upstream_${upstreamRes.status}`,
+      };
+    }
+
+    const data = (await upstreamRes.json()) as {
+      candidates?: Array<{
+        content?: { parts?: Array<{ text?: string }> };
+      }>;
+    };
+
+    const text =
+      data.candidates?.[0]?.content?.parts
+        ?.map((p) => (typeof p.text === 'string' ? p.text : ''))
+        .join('\n')
+        .trim() || '';
+
+    if (!text) return { ok: false, status: 502, code: 'empty_reply' };
+    return { ok: true, text };
+  } catch (err) {
+    const e = err as { name?: string; cause?: { code?: string } };
+    const isTimeout = e?.name === 'AbortError' || e?.name === 'TimeoutError';
+    const safeCause = typeof e?.cause?.code === 'string' ? e.cause.code : e?.name || 'unknown';
+    console.error('[aoun-assistant]', model, isTimeout ? 'timeout' : safeCause);
+    return {
+      ok: false,
+      status: isTimeout ? 504 : 502,
+      code: isTimeout ? 'timeout' : `fetch_${safeCause}`,
+    };
+  } finally {
+    clearTimeout(timer);
   }
-
-  const data = (await upstreamRes.json()) as {
-    candidates?: Array<{
-      content?: { parts?: Array<{ text?: string }> };
-    }>;
-  };
-
-  const text =
-    data.candidates?.[0]?.content?.parts
-      ?.map((p) => (typeof p.text === 'string' ? p.text : ''))
-      .join('\n')
-      .trim() || '';
-
-  if (!text) return { ok: false, status: 502 };
-  return { ok: true, text };
 }
 
 export async function GET(): Promise<Response> {
@@ -294,14 +321,14 @@ export async function POST(request: Request): Promise<Response> {
     );
   }
 
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-  const rawModel = (process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite').trim();
-  const primaryModel = ALLOWED_MODEL_PATTERN.test(rawModel) ? rawModel : 'gemini-3.1-flash-lite';
+  const apiKey = sanitizeEnvSecret(process.env.GEMINI_API_KEY);
+  const rawModel = sanitizeEnvSecret(process.env.GEMINI_MODEL || 'gemini-flash-lite-latest');
+  const primaryModel = ALLOWED_MODEL_PATTERN.test(rawModel) ? rawModel : 'gemini-flash-lite-latest';
   const fallbackModel =
-    primaryModel === 'gemini-flash-lite-latest' ? 'gemini-3.1-flash-lite' : 'gemini-flash-lite-latest';
+    primaryModel === 'gemini-3.1-flash-lite' ? 'gemini-flash-lite-latest' : 'gemini-3.1-flash-lite';
 
   if (!apiKey) {
-    return jsonResponse(503, { error: 'Assistant service is not configured' });
+    return jsonResponse(503, { error: 'Assistant service is not configured', code: 'missing_key' });
   }
 
   let rawBody = '';
@@ -348,35 +375,38 @@ export async function POST(request: Request): Promise<Response> {
   const systemInstruction = buildSystemInstruction(language, safeContext);
 
   const modelsToTry = [
-    { model: primaryModel, timeoutMs: 11_000 },
-    { model: fallbackModel, timeoutMs: 13_000 },
+    { model: primaryModel, timeoutMs: 14_000 },
+    { model: fallbackModel, timeoutMs: 12_000 },
   ];
 
   let lastStatus = 502;
-  for (const attempt of modelsToTry) {
-    try {
-      const result = await callGemini(
-        attempt.model,
-        apiKey,
-        systemInstruction,
-        messages,
-        attempt.timeoutMs
-      );
-      if (result.ok) {
-        const safeReply = result.text
-          .replace(/<[^>]*>/g, '')
-          .replace(/AQ\.[A-Za-z0-9_-]{10,}/g, '[redacted]')
-          .slice(0, 1500);
+  let lastCode = 'unavailable';
 
-        const lastUserText = messages[messages.length - 1].text;
-        const suggestions = suggestSafeRoutes(lastUserText, safeReply, language);
-        return jsonResponse(200, { reply: safeReply, suggestions });
-      }
-      lastStatus = result.status === 429 ? 429 : 502;
-      if (result.status === 429) break;
-    } catch {
-      lastStatus = 504;
+  for (const attempt of modelsToTry) {
+    const result = await callGemini(
+      attempt.model,
+      apiKey,
+      systemInstruction,
+      messages,
+      attempt.timeoutMs
+    );
+    if (result.ok) {
+      const safeReply = result.text
+        .replace(/<[^>]*>/g, '')
+        .replace(/AQ\.[A-Za-z0-9_-]{10,}/g, '[redacted]')
+        .slice(0, 1500);
+
+      const lastUserText = messages[messages.length - 1].text;
+      const suggestions = suggestSafeRoutes(lastUserText, safeReply, language);
+      return jsonResponse(200, { reply: safeReply, suggestions });
     }
+
+    lastCode = result.code;
+    if (result.status === 429) {
+      lastStatus = 429;
+      break;
+    }
+    lastStatus = result.status === 504 ? 504 : 502;
   }
 
   return jsonResponse(lastStatus, {
@@ -386,5 +416,6 @@ export async function POST(request: Request): Promise<Response> {
         : lastStatus === 504
           ? 'Assistant request timed out'
           : 'Assistant temporarily unavailable',
+    code: lastCode,
   });
 }
