@@ -225,13 +225,20 @@ function suggestSafeRoutes(
   return links.slice(0, 2);
 }
 
+interface GeminiResult {
+  ok: boolean;
+  text: string;
+  status: number;
+  code: string;
+}
+
 async function callGemini(
   model: string,
   apiKey: string,
   systemInstruction: string,
   messages: ChatTurn[],
   timeoutMs: number
-): Promise<{ ok: true; text: string } | { ok: false; status: number; code: string }> {
+): Promise<GeminiResult> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -262,6 +269,7 @@ async function callGemini(
     if (!upstreamRes.ok) {
       return {
         ok: false,
+        text: '',
         status: upstreamRes.status,
         code: `upstream_${upstreamRes.status}`,
       };
@@ -279,8 +287,8 @@ async function callGemini(
         .join('\n')
         .trim() || '';
 
-    if (!text) return { ok: false, status: 502, code: 'empty_reply' };
-    return { ok: true, text };
+    if (!text) return { ok: false, text: '', status: 502, code: 'empty_reply' };
+    return { ok: true, text, status: 200, code: 'ok' };
   } catch (err) {
     const e = err as { name?: string; cause?: { code?: string } };
     const isTimeout = e?.name === 'AbortError' || e?.name === 'TimeoutError';
@@ -288,6 +296,7 @@ async function callGemini(
     console.error('[aoun-assistant]', model, isTimeout ? 'timeout' : safeCause);
     return {
       ok: false,
+      text: '',
       status: isTimeout ? 504 : 502,
       code: isTimeout ? 'timeout' : `fetch_${safeCause}`,
     };
